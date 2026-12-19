@@ -183,6 +183,7 @@ repositories {
 configurations.create('journeyMapModernApiSource') { transitive = false }
 configurations.create('journeyMapBetaApiSource') { transitive = false }
 dependencies {
+    testImplementation 'junit:junit:4.13.2'
     journeyMapModernApiSource 'maven.modrinth:journeymap:1y04dWbe'
     journeyMapBetaApiSource 'curse.maven:journeymap-32274:5777473'
 }
