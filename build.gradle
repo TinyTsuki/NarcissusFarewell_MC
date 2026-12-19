@@ -201,6 +201,7 @@ configurations.configureEach { configuration ->
 repositories { flatDir { dirs journeyMapApiDirectory } }
 
 dependencies {
+    testImplementation 'junit:junit:4.13.2'
     runtimeOnly fg.deobf("maven.modrinth:spark:4FXHDE9F")
     runtimeOnly fg.deobf("curse.maven:rubidium-extra-654373:6101745")
     // Development runtime performance mod; not bundled into published artifacts.
