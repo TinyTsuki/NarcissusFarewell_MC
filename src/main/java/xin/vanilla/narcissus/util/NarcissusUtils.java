@@ -1,6 +1,7 @@
 package xin.vanilla.narcissus.util;
 
 import lombok.NonNull;
+import net.minecraft.core.BlockPos;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.core.Registry;
 import net.minecraft.nbt.CompoundTag;
@@ -1062,7 +1063,6 @@ public class NarcissusUtils {
         }
         if (ticket == null || !ticket.live()) return;
         ticket.targetGuard(targetValid);
-        SafeWorldCoordinate before = new SafeWorldCoordinate(player);
         Level world = player.level;
         if (world != null) {
             ServerLevel level = DimensionUtils.getLevel(after.dimension());
@@ -1076,14 +1076,14 @@ public class NarcissusUtils {
                         return;
                     }
                     search.searchDestination(player, after, type, tprHorizontalRange, ticket,
-                            session -> finishSearch(search, session, ticket, player, payer, type, before, level, onSuccess));
+                            session -> finishSearch(search, session, ticket, player, payer, type, level, onSuccess));
                 } else {
                     if (!ticket.resolve(after)) {
                         ticket.cancel();
                         return;
                     }
                     executeTeleportWithCountdown(player, type,
-                            () -> finishTeleport(ticket, player, payer, type, before, level, null, onSuccess), ticket::cancel);
+                            () -> finishTeleport(ticket, player, payer, type, level, null, onSuccess), ticket::cancel);
                 }
             } else ticket.cancel();
         } else ticket.cancel();
@@ -1097,7 +1097,6 @@ public class NarcissusUtils {
             return;
         }
         SafeWorldCoordinate after = session.destination();
-        SafeWorldCoordinate before = new SafeWorldCoordinate(player);
         ServerLevel level = player.server.getLevel(after.dimension());
         if (level == null) {
             session.cancel();
@@ -1105,134 +1104,192 @@ public class NarcissusUtils {
         }
         if (after.safe()) {
             search.continueDestination(session, after, type, -1,
-                    next -> finishSearch(search, next, ticket, player, player, type, before, level, () -> {
+                    next -> finishSearch(search, next, ticket, player, player, type, level, () -> {
                     }));
-        } else finishSearch(search, session, ticket, player, player, type, before, level, () -> {
+        } else finishSearch(search, session, ticket, player, player, type, level, () -> {
         });
     }
 
     private static void finishSearch(NarcissusSearchService search, NarcissusSearchService.Session session,
                                      NarcissusCostService.Ticket ticket, ServerPlayer player, ServerPlayer payer,
-                                     EnumTeleportType type, SafeWorldCoordinate before, ServerLevel level, Runnable onSuccess) {
-        ItemStack supportItem = session.supportItem();
-        if (!supportItem.isEmpty()) ticket.requireSupportItem(supportItem);
+                                     EnumTeleportType type, ServerLevel level, Runnable onSuccess) {
         if (!ticket.resolve(session.destination())) {
             session.cancel();
             return;
         }
-        BlockState supportState = session.supportState();
-        Runnable supportBlock = supportState == null ? null : () -> {
-            if (!supportItem.isEmpty() && !ItemUtils.removePlayerItem(player, supportItem.copy())) {
-                throw new IllegalStateException("Teleport support item disappeared after payment");
-            }
-            if (!level.setBlockAndUpdate(session.destination().toBlockPos().below(), supportState.getBlock().defaultBlockState())) {
-                throw new IllegalStateException("Teleport support block could not be placed");
-            }
-        };
+        Runnable supportBlock = prepareSupport(ticket, player, level, session.supportState(), session.supportItem());
         session.waitForCountdown();
         TeleportCountdownTracker.Session countdown = executeTeleportWithCountdown(player, type,
-                () -> search.complete(session, () -> finishTeleport(ticket, player, payer, type, before, level, supportBlock, onSuccess)), session::cancel);
+                () -> search.complete(session, () -> finishTeleport(ticket, player, payer, type, level, supportBlock, onSuccess)), session::cancel);
         session.attachCountdown(countdown);
     }
 
+    private static Runnable prepareSupport(NarcissusCostService.Ticket ticket, ServerPlayer player,
+                                           ServerLevel level, BlockState supportState, ItemStack supportItem) {
+        if (supportState == null) return null;
+        if (!supportItem.isEmpty()) ticket.requireSupportItem(supportItem);
+        BlockPos pos = ticket.destination().toBlockPos().below();
+        BooleanSupplier available = () -> pos.getY() >= DimensionUtils.getWorldMinY(level)
+                && pos.getY() < DimensionUtils.getWorldMaxY(level) && level.getWorldBorder().isWithinBounds(pos)
+                && level.isEmptyBlock(pos);
+        ticket.targetGuard(available);
+        return () -> {
+            if (!available.getAsBoolean()) throw new IllegalStateException("Teleport support position changed");
+            if (!supportItem.isEmpty() && !ItemUtils.removePlayerItem(player, supportItem.copy()))
+                throw new IllegalStateException("Teleport support item disappeared after payment");
+            if (!level.setBlockAndUpdate(pos, supportState.getBlock().defaultBlockState())
+                    || level.getBlockState(pos).getBlock() != supportState.getBlock())
+                throw new IllegalStateException("Teleport support placement failed, item consumed: " + !supportItem.isEmpty());
+        };
+    }
+
     private static void finishTeleport(NarcissusCostService.Ticket ticket, ServerPlayer player,
-                                       ServerPlayer payer, EnumTeleportType type, SafeWorldCoordinate before,
+                                       ServerPlayer payer, EnumTeleportType type,
                                        ServerLevel level, Runnable supportBlock, Runnable onSuccess) {
-        CostPaymentPlan plan = ticket.commit();
-        if (!plan.isCommitted()) {
-            MessageUtils.sendNotification(payer, NarcissusComponent.get().transAuto("cost_failure",
-                    plan.failure().enumDescription()), NarcissusNotificationTypes.TELEPORT_ERROR);
-            return;
+        if (!ticket.live()) return;
+        try (NarcissusCostService.Ticket executing = ticket) {
+            if (!teleportPlayer(executing, player, payer, type, level, supportBlock)) return;
         }
-        if (supportBlock != null) supportBlock.run();
-        if (!teleportPlayer(player, ticket.destination(), type, before, level)) return;
-        ticket.completed();
         onSuccess.run();
     }
 
-    private static boolean teleportPlayer(@NonNull ServerPlayer player, @NonNull SafeWorldCoordinate after, EnumTeleportType type, SafeWorldCoordinate before, ServerLevel level) {
+    private static boolean teleportPlayer(NarcissusCostService.Ticket ticket, ServerPlayer player,
+                                          ServerPlayer payer, EnumTeleportType type,
+                                          ServerLevel level, Runnable supportBlock) {
+        SafeWorldCoordinate before = new SafeWorldCoordinate(player);
+        SafeWorldCoordinate after = ticket.destination();
         ResourceLocation sound = Identifier.id().parse(CommonConfig.get().base().other().tpSound());
-        NarcissusUtils.playSound(player, sound, 1.0f, 1.0f);
-        after.y(Math.floor(after.y()) + 0.1);
-
         List<Entity> followers = collectFollowers(player);
         boolean withVehicle = CommonConfig.get().base().teleportTogether().tpWithVehicle();
         Entity root = withVehicle ? player.getRootVehicle() : player;
         Set<Entity> transferred = Collections.newSetFromMap(new IdentityHashMap<>());
-        SafeWorldCoordinate transferBefore = new SafeWorldCoordinate(player);
-        TeleportHistoryScope transferScope = TeleportHistoryScope.track(player);
-        boolean moved;
-        try (TeleportHistoryScope recordingScope = transferScope) {
-            moved = RidingTransfer.transfer(root, player, new RidingTransfer.Backend<Entity>() {
-                public List<Entity> passengers(Entity entity) {
-                    return withVehicle ? entity.getPassengers() : Collections.emptyList();
-                }
 
-                public List<Entity> attachmentOrder(Entity vehicle, List<Entity> passengers) {
-                    if (vehicle.getControllingPassenger() instanceof Player) return passengers;
-                    // Native addPassenger prepends players on vehicles without a player controller.
-                    List<Entity> order = new ArrayList<>(passengers.size());
-                    for (Entity passenger : passengers) {
-                        if (passenger instanceof Player) order.add(0, passenger);
-                        else order.add(passenger);
-                    }
-                    return order;
-                }
+        class Transfer implements RidingTransfer.Backend<Entity> {
+            private CostPaymentPlan payment;
+            private boolean displaced;
+            private boolean placed;
 
-                public Entity vehicle(Entity entity) {
-                    return entity.getVehicle();
+            public boolean beforeDetach() {
+                payment = ticket.commit();
+                if (!payment.isCommitted() || !ticket.actorsPresent()) return false;
+                if (supportBlock != null) {
+                    supportBlock.run();
+                    placed = true;
+                    if (!ticket.actorsPresent()) return false;
                 }
+                NarcissusUtils.playSound(player, sound, 1.0f, 1.0f);
+                return true;
+            }
 
-                public void detach(Entity entity) {
-                    entity.stopRiding();
+            public List<Entity> passengers(Entity entity) {
+                return withVehicle ? entity.getPassengers() : Collections.emptyList();
+            }
+
+            public List<Entity> attachmentOrder(Entity vehicle, List<Entity> passengers) {
+                if (vehicle.getControllingPassenger() instanceof Player) return passengers;
+                // Native addPassenger prepends players on vehicles without a player controller.
+                List<Entity> order = new ArrayList<>(passengers.size());
+                for (Entity passenger : passengers) {
+                    if (passenger instanceof Player) order.add(0, passenger);
+                    else order.add(passenger);
                 }
+                return order;
+            }
 
-                public Entity move(Entity entity) {
-                    transferred.add(entity);
+            public Entity vehicle(Entity entity) {
+                return entity.getVehicle();
+            }
+
+            public void detach(Entity entity) {
+                entity.stopRiding();
+            }
+
+            public Entity move(Entity entity) {
+                if (!ticket.actorsPresent()) return null;
+                transferred.add(entity);
+                double x = entity.getX(), y = entity.getY(), z = entity.getZ();
+                Object origin = entity.level;
+                Entity result = null;
+                try {
                     if (entity == player) {
                         try (TeleportHistoryScope ignored = TeleportHistoryScope.open(player, level.dimension(), after.x(), after.y(), after.z())) {
-                            return doTeleport(entity, after, level);
+                            result = doTeleport(entity, after, level);
                         }
-                    }
-                    return doTeleport(entity, after, level);
+                    } else result = doTeleport(entity, after, level);
+                    return result;
+                } finally {
+                    // 原生移动可能已改变坐标后才抛错，跨维度时还可能返回替换实体。
+                    Entity actual = result == null ? entity : result;
+                    if (actual.level != origin || actual.getX() != x || actual.getY() != y || actual.getZ() != z)
+                        displaced = true;
                 }
-
-                public boolean alive(Entity entity) {
-                    return entity != null && !entity.isRemoved();
-                }
-
-                public boolean atDestination(Entity entity) {
-                    return entity.level == level && Math.abs(entity.getX() - after.x()) < 0.001
-                            && Math.abs(entity.getY() - after.y()) < 0.001 && Math.abs(entity.getZ() - after.z()) < 0.001;
-                }
-
-                public boolean sameWorld(Entity first, Entity second) {
-                    return first.level == second.level;
-                }
-
-                public boolean attach(Entity entity, Entity vehicle) {
-                    return entity.startRiding(vehicle, true);
-                }
-            });
-        } catch (RuntimeException error) {
-            LOGGER.error("Teleport riding transfer failed for {}", player.getUUID(), error);
-            moved = false;
-        }
-        if (!moved) {
-            SafeWorldCoordinate actual = new SafeWorldCoordinate(player);
-            if ((!transferBefore.dimension().equals(actual.dimension()) || transferBefore.x() != actual.x()
-                    || transferBefore.y() != actual.y() || transferBefore.z() != actual.z())
-                    && !transferScope.hasRecordedActualEnd(player, actual.dimension(), actual.x(), actual.y(), actual.z())) {
-                TeleportRecord record = new TeleportRecord();
-                record.setTeleportTime(new Date());
-                record.setTeleportType(EnumTeleportType.OTHER);
-                record.setBefore(transferBefore);
-                record.setAfter(actual);
-                PlayerTeleportData.getData(player).addTeleportRecords(record);
-                TeleportHistoryScope.noteRecorded(player, actual.dimension(), actual.x(), actual.y(), actual.z());
-                PlayerTeleportData.syncPlayerData(player);
             }
+
+            public boolean alive(Entity entity) {
+                return entity != null && !entity.isRemoved();
+            }
+
+            public boolean atDestination(Entity entity) {
+                return entity.level == level && Math.abs(entity.getX() - after.x()) < 0.001
+                        && Math.abs(entity.getY() - after.y()) < 0.001 && Math.abs(entity.getZ() - after.z()) < 0.001;
+            }
+
+            public boolean sameWorld(Entity first, Entity second) {
+                return first.level == second.level;
+            }
+
+            public boolean attach(Entity entity, Entity vehicle) {
+                return entity.startRiding(vehicle, true);
+            }
+        }
+
+        Transfer transfer = new Transfer();
+        TeleportHistoryScope scope = TeleportHistoryScope.track(player);
+        boolean arrived = false;
+        try (TeleportHistoryScope ignored = scope) {
+            arrived = RidingTransfer.transfer(root, player, transfer) && ticket.actorsPresent();
+        } catch (RuntimeException error) {
+            LOGGER.warn("Teleport execution failed for {}", player.getUUID(), error);
+        }
+        CostPaymentPlan payment = transfer.payment;
+        if (payment == null) {
             MessageUtils.sendNotification(player, NarcissusComponent.get().transAuto("teleport_failed"), NarcissusNotificationTypes.TELEPORT_ERROR);
+            return false;
+        }
+        if (!payment.isCommitted()) {
+            MessageUtils.sendNotification(payer, NarcissusComponent.get().transAuto("cost_failure",
+                    payment.failure().enumDescription()), NarcissusNotificationTypes.TELEPORT_ERROR);
+            return false;
+        }
+
+        // 只记录移动方的实际位移。车辆先移动而玩家留在原处时，不生成虚假的回程点。
+        SafeWorldCoordinate actual = new SafeWorldCoordinate(player);
+        boolean moved = !before.dimension().equals(actual.dimension()) || before.x() != actual.x()
+                || before.y() != actual.y() || before.z() != actual.z();
+        if (!arrived) {
+            LOGGER.warn("Paid teleport {} payer={} moving={} cards={} resources={} support={} destination={} [{}, {}, {}] actual={} [{}, {}, {}]",
+                    moved || transfer.displaced ? "PARTIAL" : "UNMOVED", payer.getUUID(), player.getUUID(),
+                    payment.cardAmount(), payment.resourceAmount(), supportBlock == null ? "NONE" : transfer.placed ? "PLACED" : "NOT_PLACED",
+                    after.dimension(), after.x(), after.y(), after.z(), actual.dimension(), actual.x(), actual.y(), actual.z());
+        } else if (LOGGER.isDebugEnabled()) {
+            LOGGER.debug("Paid teleport ARRIVED payer={} moving={} cards={} resources={} supportPlaced={} actual={} [{}, {}, {}]",
+                    payer.getUUID(), player.getUUID(), payment.cardAmount(), payment.resourceAmount(), transfer.placed,
+                    actual.dimension(), actual.x(), actual.y(), actual.z());
+        }
+        if ((arrived || moved) && !scope.hasRecordedActualEnd(player, actual.dimension(), actual.x(), actual.y(), actual.z())) {
+            TeleportRecord record = new TeleportRecord();
+            record.setTeleportTime(new Date());
+            record.setTeleportType(arrived ? type : EnumTeleportType.OTHER);
+            record.setBefore(before);
+            record.setAfter(actual);
+            PlayerTeleportData.getData(player).addTeleportRecords(record);
+            TeleportHistoryScope.noteRecorded(player, actual.dimension(), actual.x(), actual.y(), actual.z());
+            PlayerTeleportData.syncPlayerData(player);
+        }
+        if (!arrived) {
+            MessageUtils.sendNotification(player, NarcissusComponent.get().transAuto("teleport_failed"), NarcissusNotificationTypes.TELEPORT_ERROR);
+            if (payer != player)
+                MessageUtils.sendNotification(payer, NarcissusComponent.get().transAuto("teleport_failed"), NarcissusNotificationTypes.TELEPORT_ERROR);
             return false;
         }
         for (Entity follower : followers) {
@@ -1248,14 +1305,6 @@ public class NarcissusUtils {
         }
 
         NarcissusUtils.playSound(player, sound, 1.0f, 1.0f);
-        TeleportRecord record = new TeleportRecord();
-        record.setTeleportTime(new Date());
-        record.setTeleportType(type);
-        record.setBefore(before);
-        record.setAfter(after);
-        PlayerTeleportData.getData(player).addTeleportRecords(record);
-        TeleportHistoryScope.noteRecorded(player, after.dimension(), after.x(), after.y(), after.z());
-        PlayerTeleportData.syncPlayerData(player);
         return true;
     }
 
