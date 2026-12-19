@@ -160,6 +160,7 @@ configurations.create('narcissusMapApiSources') { transitive = false }
 def journeyMapContract = 'maven.modrinth:journeymap:5YEj4JLa'
 def xaeroCompileReference = 'maven.modrinth:xaeros-minimap:ktORDOcM'
 dependencies {
+    testImplementation 'junit:junit:4.13.2'
     narcissusMapApiSources journeyMapContract
     narcissusMapApiSources xaeroCompileReference
 }
