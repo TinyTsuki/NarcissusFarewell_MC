@@ -86,6 +86,7 @@ repositories {
 }
 
 dependencies {
+    testImplementation 'junit:junit:4.13.2'
     implementation include('com.electronwill.night-config:core:3.6.4')
     implementation include('com.electronwill.night-config:toml:3.6.4')
     modRuntimeOnly "maven.modrinth:sodium-extra:mDbF0LZT"
