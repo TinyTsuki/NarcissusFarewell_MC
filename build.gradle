@@ -179,6 +179,7 @@ repositories {
 }
 
 dependencies {
+    testImplementation 'junit:junit:4.13.2'
     runtimeOnly fg.deobf("maven.modrinth:spark:1dlOe6ez")
     runtimeOnly fg.deobf("curse.maven:rubidium-extra-654373:4768249")
     // Development runtime performance mod; not bundled into published artifacts.
