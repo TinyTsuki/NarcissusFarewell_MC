@@ -88,7 +88,8 @@ public final class NarcissusCostService implements AutoCloseable {
                     return EnumCostFailure.INVALID_OPERATION;
                 Ticket ticket = pending.get(moving.getUUID());
                 if (context.phase() == CostPhase.COMMIT && (ticket == null || ticket.id != context.operationId()
-                        || !ticket.targetValid.getAsBoolean())) return EnumCostFailure.UNKNOWN_TARGET;
+                        || !ticket.actorsPresent() || !ticket.targetValid.getAsBoolean()))
+                    return EnumCostFailure.UNKNOWN_TARGET;
                 return EnumCostFailure.NONE;
             }
 
@@ -199,7 +200,8 @@ public final class NarcissusCostService implements AutoCloseable {
         Ticket ticket = pending.remove(player);
         if (ticket != null) ticket.cancel();
         for (Ticket other : new ArrayList<>(pending.values()))
-            if (other.payer.equals(player) || Objects.equals(other.target, player)) other.cancel();
+            if (other.payer.getUUID().equals(player) || other.target != null && other.target.getUUID().equals(player))
+                other.cancel();
     }
 
     public void quote(ServerPlayerEntity player, CostQuoteRequest request) {
@@ -226,27 +228,28 @@ public final class NarcissusCostService implements AutoCloseable {
             throw new IllegalStateException("Teleport requires owner thread");
         if (request != null && pending.values().stream().anyMatch(t -> t.request == request && !t.cancelled))
             return null;
+        Ticket active = pending.get(moving.getUUID());
+        if (active != null && active.committing) return null;
         CostConfiguration selection = config.selection(type);
-        Ticket ticket = new Ticket(++sequence, Math.max(1, runtime.generationId()), selection, moving.getUUID(), payer.getUUID(),
-                target == null ? null : target.getUUID(), request, type);
-        Ticket old = pending.put(ticket.moving, ticket);
+        Ticket ticket = new Ticket(++sequence, Math.max(1, runtime.generationId()), selection, moving, payer, target, request, type);
+        Ticket old = pending.put(moving.getUUID(), ticket);
         if (old != null) old.cancel();
         return ticket;
     }
 
-    public final class Ticket {
+    public final class Ticket implements AutoCloseable {
         private final long id, generation;
         private final CostConfiguration selection;
-        private final UUID moving, payer, target;
+        private final ServerPlayerEntity moving, payer, target;
         private final TeleportRequest request;
         private final EnumTeleportType type;
-        private boolean cancelled;
+        private boolean cancelled, committing;
         private CostOperation operation;
         private SafeWorldCoordinate destination;
         private ItemStack supportItem;
         private BooleanSupplier targetValid = () -> true;
 
-        private Ticket(long id, long generation, CostConfiguration selection, UUID moving, UUID payer, UUID target, TeleportRequest request, EnumTeleportType type) {
+        private Ticket(long id, long generation, CostConfiguration selection, ServerPlayerEntity moving, ServerPlayerEntity payer, ServerPlayerEntity target, TeleportRequest request, EnumTeleportType type) {
             this.id = id;
             this.generation = generation;
             this.selection = selection;
@@ -258,11 +261,23 @@ public final class NarcissusCostService implements AutoCloseable {
         }
 
         public boolean live() {
-            return !cancelled && pending.get(moving) == this;
+            return !cancelled && !committing && pending.get(moving.getUUID()) == this;
+        }
+
+        // 重连后 UUID 可以相同，旧请求不能在新玩家实例上继续扣费或移动。
+        public boolean actorsPresent() {
+            return !cancelled && online(moving) && (payer == moving || online(payer))
+                    && (target == null || target == moving || online(target));
+        }
+
+        private boolean online(ServerPlayerEntity player) {
+            return ForgeCostQuoteAccess.connected(server, player) && player.isAlive() && !player.removed;
         }
 
         public void targetGuard(BooleanSupplier guard) {
-            targetValid = Objects.requireNonNull(guard);
+            Objects.requireNonNull(guard);
+            BooleanSupplier previous = targetValid;
+            targetValid = () -> previous.getAsBoolean() && guard.getAsBoolean();
         }
 
         public void requireSupportItem(ItemStack item) {
@@ -272,8 +287,14 @@ public final class NarcissusCostService implements AutoCloseable {
         public void cancel() {
             if (!server.isSameThread()) throw new IllegalStateException("Teleport cancellation requires owner thread");
             cancelled = true;
-            pending.remove(moving, this);
-            if (operation != null) operation.cancel();
+            close();
+        }
+
+        @Override
+        public void close() {
+            if (!server.isSameThread()) throw new IllegalStateException("Teleport completion requires owner thread");
+            pending.remove(moving.getUUID(), this);
+            if (operation != null && !committing) operation.cancel();
         }
 
         public boolean resolve(SafeWorldCoordinate coordinate) {
@@ -290,12 +311,9 @@ public final class NarcissusCostService implements AutoCloseable {
         }
 
         private CostEvaluation open(CostConfiguration cfg, long gen, CostPhase phase) {
-            ServerPlayerEntity actor = server.getPlayerList().getPlayer(moving), paying = server.getPlayerList().getPlayer(payer);
-            ServerPlayerEntity other = target == null ? null : server.getPlayerList().getPlayer(target);
-            if (actor == null || paying == null || target != null && other == null)
-                throw new IllegalStateException("Teleport actor disconnected");
-            return ForgeCostContext.open(id, gen, phase, type, cfg, actor, paying, request == null ? null : paying,
-                    other, destination, request, NarcissusUtils.getTeleportCoolDown(paying, type, request));
+            if (!actorsPresent()) throw new IllegalStateException("Teleport actor disconnected");
+            return ForgeCostContext.open(id, gen, phase, type, cfg, moving, payer, request == null ? null : payer,
+                    target, destination, request, NarcissusUtils.getTeleportCoolDown(payer, type, request));
         }
 
         public SafeWorldCoordinate destination() {
@@ -304,6 +322,11 @@ public final class NarcissusCostService implements AutoCloseable {
 
         public CostPaymentPlan commit() {
             if (!live() || operation == null) return CostPaymentPlan.failed(EnumCostFailure.INVALID_OPERATION);
+            if (!actorsPresent()) {
+                cancel();
+                return CostPaymentPlan.failed(EnumCostFailure.ACTOR_UNAVAILABLE);
+            }
+            committing = true;
             CostPaymentPlan result;
             try (CostEvaluation evaluation = open(config.selection(type), Math.max(1, runtime.generationId()), CostPhase.COMMIT)) {
                 result = payment.commit(operation, evaluation.context());
@@ -311,13 +334,11 @@ public final class NarcissusCostService implements AutoCloseable {
                 LOGGER.error("Teleport payment unavailable", error);
                 result = CostPaymentPlan.failed(EnumCostFailure.CONFIGURATION_UNAVAILABLE);
             }
-            cancelled = true;
-            pending.remove(moving, this);
+            // 已提交的费用可能包含外部命令。无论后续落点如何，都不能再次受理同一请求。
+            if (result.isCommitted() && request != null) {
+                NarcissusFarewell.getTeleportRequest().remove(request.getRequestId(), request);
+            }
             return result;
-        }
-
-        public void completed() {
-            if (request != null) NarcissusFarewell.getTeleportRequest().remove(request.getRequestId(), request);
         }
     }
 
