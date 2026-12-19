@@ -71,6 +71,7 @@ configurations {
 }
 
 dependencies {
+    testImplementation 'junit:junit:4.13.2'
     modCompileOnly 'info.journeymap:journeymap-api-fabric:1.16.5-2.0.0'
     if (project.findProperty('minimapSmoke') == 'journey') {
         modRuntimeOnly 'maven.modrinth:journeymap:E1z7XbIe'
