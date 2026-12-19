@@ -21,6 +21,11 @@ public final class RidingTransfer {
 
         E vehicle(E entity);
 
+        /**
+         * 骑乘关系完整后才允许结算。失败时原骑乘关系保持不变。
+         */
+        boolean beforeDetach();
+
         void detach(E entity);
 
         E move(E entity);
@@ -55,7 +60,12 @@ public final class RidingTransfer {
                 order.add(passenger);
             }
         }
-        if (!current.containsKey(player)) return false;
+        if (!current.containsKey(player) || !backend.beforeDetach()) return false;
+        // 扣费命令和方块事件可以同步改变车辆或触发下线。
+        for (E entity : order) {
+            if (!backend.alive(entity) || backend.vehicle(entity) != parents.get(entity)) return false;
+            if (!matches(backend.passengers(entity), children.get(entity), current)) return false;
+        }
         boolean success = false;
         RuntimeException failure = null;
         try {
@@ -65,17 +75,13 @@ public final class RidingTransfer {
             }
             // Validate the vehicle migration before moving the initiating player.
             for (E entity : order) {
-                if (entity != player && !move(entity, current, backend)) return false;
+                if (entity != player && (!backend.alive(player) || !move(entity, current, backend))) return false;
             }
             if (!move(player, current, backend)) return false;
             if (!restore(attachments, parents, current, backend, false)) return false;
             for (E entity : order) {
-                List<E> actual = backend.passengers(current.get(entity));
-                List<E> expected = children.get(entity);
-                if (actual.size() != expected.size()) return false;
-                for (int index = 0; index < expected.size(); index++) {
-                    if (actual.get(index) != current.get(expected.get(index))) return false;
-                }
+                if (!backend.alive(current.get(entity))) return false;
+                if (!matches(backend.passengers(current.get(entity)), children.get(entity), current)) return false;
             }
             success = true;
             return true;
@@ -94,7 +100,16 @@ public final class RidingTransfer {
         }
     }
 
+    private static <E> boolean matches(List<E> actual, List<E> expected, Map<E, E> current) {
+        if (actual.size() != expected.size()) return false;
+        for (int index = 0; index < expected.size(); index++) {
+            if (actual.get(index) != current.get(expected.get(index))) return false;
+        }
+        return true;
+    }
+
     private static <E> boolean move(E entity, Map<E, E> current, Backend<E> backend) {
+        if (!backend.alive(entity)) return false;
         E moved = backend.move(entity);
         if (moved != null) current.put(entity, moved);
         return backend.alive(moved) && backend.atDestination(moved);
