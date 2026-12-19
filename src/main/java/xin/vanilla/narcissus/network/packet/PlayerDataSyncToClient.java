@@ -66,20 +66,20 @@ public class PlayerDataSyncToClient extends SplitPacket
         this.teleportCard = buffer.readInt();
 
         this.teleportRecords = new ArrayList<>();
-        int size = buffer.readInt();
+        int size = checkedCount(buffer.readInt(), getChunkSize());
         for (int i = 0; i < size; i++) {
             this.teleportRecords.add(TeleportRecord.readFromNBT(NarcissusNbtPacketCodec.read(buffer)));
         }
 
         this.homeCoordinate = new LinkedHashMap<>();
-        int homeSize = buffer.readInt();
+        int homeSize = checkedCount(buffer.readInt(), getChunkSize());
         for (int i = 0; i < homeSize; i++) {
             this.homeCoordinate.put(new KeyValue<>(buffer.readUtf(), buffer.readUtf()),
                     SafeWorldCoordinate.fromTag(NarcissusNbtPacketCodec.read(buffer)));
         }
 
         this.defaultHome = new HashMap<>();
-        int defaultSize = buffer.readInt();
+        int defaultSize = checkedCount(buffer.readInt(), 4096);
         for (int i = 0; i < defaultSize; i++) {
             this.defaultHome.put(buffer.readUtf(), buffer.readUtf());
         }
@@ -172,6 +172,9 @@ public class PlayerDataSyncToClient extends SplitPacket
 
     @Override
     public PlayerDataSyncToClient mergePackets(List<PlayerDataSyncToClient> packets) {
+        for (PlayerDataSyncToClient packet : packets) {
+            if (!playerUUID.equals(packet.playerUUID)) return null;
+        }
         return new PlayerDataSyncToClient(packets);
     }
 
